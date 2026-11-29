@@ -100,6 +100,36 @@ export function disconnect() {
   localStorage.removeItem(TOKEN_KEY);
 }
 
+// Everything the toolbox reads. Read-only; nothing is ever changed.
+const SCOPES = [
+  "playlist-read-private",
+  "playlist-read-collaborative",
+  "user-library-read",
+  "user-top-read"
+];
+
+/**
+ * Whether the stored token was granted `scope`. Tokens from before a
+ * scope was added lack it, so the user has to sign in again once.
+ */
+export function hasScope(scope) {
+  const saved = readToken();
+
+  if (!saved?.accessToken) return false;
+
+  // Older tokens did not record their scopes: they only had playlists.
+  const granted = saved.scope ?? "playlist-read-private playlist-read-collaborative";
+
+  return granted.split(" ").includes(scope);
+}
+
+export class MissingScopeError extends Error {
+  constructor() {
+    super(t("errNotConnected"));
+    this.name = "MissingScopeError";
+  }
+}
+
 export async function loginWithSpotify() {
   const clientId = getClientId();
 
@@ -120,7 +150,7 @@ export async function loginWithSpotify() {
     code_challenge_method: "S256",
     code_challenge: base64url(await sha256(verifier)),
     state,
-    scope: "playlist-read-private playlist-read-collaborative"
+    scope: SCOPES.join(" ")
   });
 
   window.location.assign(`${AUTH}/authorize?${params}`);
@@ -202,7 +232,8 @@ function saveToken(data, previous = {}) {
     JSON.stringify({
       accessToken: data.access_token,
       refreshToken: data.refresh_token || previous.refreshToken || "",
-      expiresAt: Date.now() + data.expires_in * 1000
+      expiresAt: Date.now() + data.expires_in * 1000,
+      scope: data.scope ?? previous.scope
     })
   );
 }
@@ -270,6 +301,7 @@ async function spotifyFetch(url, { allowNotFound = false } = {}) {
     }
 
     if (response.status === 403) {
+      if (/scope/i.test(data.error?.message || "")) throw new MissingScopeError();
       throw new Error(t("errForbidden"));
     }
 
@@ -361,15 +393,41 @@ function artistNames(album) {
 }
 
 /**
- * Collects albums and how many tracks each contributes. Albums that
- * share the same cover image (e.g. standard and deluxe editions) are
- * merged, so a cover never appears twice in the mosaic.
+ * Compact record of a track, kept for the analysis view.
+ * `album` is the album the track came with (playlist and library items
+ * carry it; tracks listed inside an album object do not).
  */
-class AlbumCollector {
+export function compactTrack(track, album = track.album, addedAt = "") {
+  return {
+    id: track.id || "",
+    name: track.name || "",
+    artists: (track.artists || []).map(a => ({ id: a.id || "", name: a.name || "" })),
+    isrc: track.external_ids?.isrc || "",
+    durationMs: Number(track.duration_ms) || 0,
+    explicit: !!track.explicit,
+    albumId: album?.id || "",
+    albumName: album?.name || "",
+    albumArtist: album ? artistNames(album) : "",
+    albumType: album?.album_type || "",
+    releaseDate: album?.release_date || "",
+    image: album?.images?.at(-1)?.url || album?.images?.[0]?.url || "",
+    url: track.external_urls?.spotify || "",
+    addedAt: addedAt || ""
+  };
+}
+
+/**
+ * Collects albums (for the cover wall) and tracks (for the analysis).
+ * Albums that share the same cover image (e.g. standard and deluxe
+ * editions) are merged, so a cover never appears twice in the mosaic.
+ */
+export class AlbumCollector {
   constructor() {
     this.albums = new Map();
     this.keyByImage = new Map();
     this.complete = new Set(); // albums added in full
+    this.tracks = [];
+    this.trackIds = new Set();
     this.trackCount = 0;
   }
 
@@ -396,8 +454,21 @@ class AlbumCollector {
     return key;
   }
 
-  addTrack(album) {
-    const item = this.albums.get(this.key(album));
+  keepTrack(track, album, addedAt) {
+    // The same track id listed twice (e.g. pasted twice) counts once in
+    // the analysis; different versions are kept and merged there.
+    const record = compactTrack(track, album, addedAt);
+
+    if (record.id && this.trackIds.has(record.id)) return;
+    if (record.id) this.trackIds.add(record.id);
+
+    this.tracks.push(record);
+  }
+
+  addTrack(track, addedAt = "") {
+    const item = this.albums.get(this.key(track.album));
+
+    this.keepTrack(track, track.album, addedAt);
 
     if (this.complete.has(item.id)) return;
 
@@ -407,10 +478,14 @@ class AlbumCollector {
   }
 
   // A whole album counts all of its tracks.
-  addAlbum(album) {
+  addAlbum(album, addedAt = "") {
     const item = this.albums.get(this.key(album));
     const total = Math.max(1, Number(album.total_tracks) || album.tracks?.total || 1);
     const extra = Math.max(0, total - item.count);
+
+    for (const track of album.tracks?.items || []) {
+      this.keepTrack(track, album, addedAt);
+    }
 
     this.complete.add(item.id);
     item.count += extra;
@@ -418,12 +493,31 @@ class AlbumCollector {
     this.trackCount += extra;
   }
 
-  result(name) {
+  result(name = "") {
     return {
       name,
       trackCount: this.trackCount,
-      albums: [...this.albums.values()].filter(album => album.image)
+      albums: [...this.albums.values()].filter(album => album.image),
+      tracks: this.tracks
     };
+  }
+}
+
+// Follow `next` links, calling `onPage(items)` for every page.
+async function readPages(url, onPage, onProgress) {
+  let next = url;
+  let seen = 0;
+
+  while (next) {
+    const page = await spotifyFetch(next);
+    const items = page.items || [];
+
+    onPage(items);
+
+    seen += items.length;
+    if (page.total) onProgress?.(Math.min(seen, page.total), page.total);
+
+    next = page.next;
   }
 }
 
@@ -437,19 +531,15 @@ async function readPlaylist(id, collector) {
     throw new PlaylistNotOwnedError(meta.name || "");
   }
 
-  let next = `${url}/items?limit=50`;
-
-  while (next) {
-    const page = await spotifyFetch(next);
-
-    for (const entry of page.items || []) {
+  await readPages(`${url}/items?limit=50`, items => {
+    for (const entry of items) {
       const track = entry.item || entry.track;
 
-      if (track?.type === "track" && track.album) collector.addTrack(track.album);
+      if (track?.type === "track" && track.album) {
+        collector.addTrack(track, entry.added_at);
+      }
     }
-
-    next = page.next;
-  }
+  });
 
   return meta.name;
 }
@@ -457,16 +547,10 @@ async function readPlaylist(id, collector) {
 async function readArtistAlbums(id, collector) {
   const artist = await spotifyFetch(`${API}/artists/${encodeURIComponent(id)}`);
 
-  let next =
-    `${API}/artists/${encodeURIComponent(id)}/albums?include_groups=album&limit=10`;
-
-  while (next) {
-    const page = await spotifyFetch(next);
-
-    for (const album of page.items || []) collector.addAlbum(album);
-
-    next = page.next;
-  }
+  await readPages(
+    `${API}/artists/${encodeURIComponent(id)}/albums?include_groups=album&limit=10`,
+    items => items.forEach(album => collector.addAlbum(album))
+  );
 
   return artist.name;
 }
@@ -474,7 +558,7 @@ async function readArtistAlbums(id, collector) {
 /**
  * Import everything referenced in `text`.
  * `onProgress(done, total)` reports per-item lookups (albums, tracks).
- * Returns { name, trackCount, albums, skippedPlaylists }.
+ * Returns { name, trackCount, albums, tracks, skippedPlaylists }.
  */
 export async function fetchCollection(text, { onProgress = () => {} } = {}) {
   const links = parseSpotifyLinks(text);
@@ -519,10 +603,10 @@ export async function fetchCollection(text, { onProgress = () => {} } = {}) {
     if (!result) continue;
 
     if (result.type === "album") collector.addAlbum(result.data);
-    else if (result.data.album) collector.addTrack(result.data.album);
+    else if (result.data.album) collector.addTrack(result.data);
   }
 
-  const collection = collector.result("");
+  const collection = collector.result();
 
   if (!collection.albums.length && skippedPlaylists.length) {
     throw skippedPlaylists[0];
@@ -539,4 +623,63 @@ export async function fetchCollection(text, { onProgress = () => {} } = {}) {
   collection.skippedPlaylists = skippedPlaylists.length;
 
   return collection;
+}
+
+// --------------------------------------------------
+// Library (saved albums, liked songs)
+// --------------------------------------------------
+
+export async function fetchSavedAlbums({ onProgress } = {}) {
+  const collector = new AlbumCollector();
+
+  await readPages(
+    `${API}/me/albums?limit=50`,
+    items => items.forEach(entry => entry.album && collector.addAlbum(entry.album, entry.added_at)),
+    onProgress
+  );
+
+  return collector.result(t("savedAlbums"));
+}
+
+export async function fetchLikedSongs({ onProgress } = {}) {
+  const collector = new AlbumCollector();
+
+  await readPages(
+    `${API}/me/tracks?limit=50`,
+    items => {
+      for (const entry of items) {
+        if (entry.track?.album) collector.addTrack(entry.track, entry.added_at);
+      }
+    },
+    onProgress
+  );
+
+  return collector.result(t("likedSongs"));
+}
+
+// --------------------------------------------------
+// Top items
+// --------------------------------------------------
+
+export const TIME_RANGES = ["short_term", "medium_term", "long_term"];
+
+const TOP_LIMIT = 100;
+
+/**
+ * The user's top tracks or artists for a time range, best first.
+ * Spotify serves at most 50 per request; two pages give up to 100.
+ */
+export async function fetchTop(type, range) {
+  const items = [];
+  let next = `${API}/me/top/${type}?time_range=${range}&limit=50`;
+
+  while (next && items.length < TOP_LIMIT) {
+    const page = await spotifyFetch(next);
+
+    items.push(...(page.items || []));
+
+    next = page.items?.length ? page.next : null;
+  }
+
+  return items.slice(0, TOP_LIMIT);
 }

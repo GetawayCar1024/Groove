@@ -1,7 +1,7 @@
 {
-  "name": "Coverwall",
-  "short_name": "Coverwall",
-  "description": "Turn a Spotify playlist into an album cover wall.",
+  "name": "Groove",
+  "short_name": "Groove",
+  "description": "A Spotify toolbox: cover walls, playlist analysis and top charts.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

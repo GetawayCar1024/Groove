@@ -5,42 +5,117 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#101010" />
 
-  <title>Coverwall</title>
+  <title>Groove</title>
 
-  <meta
-    name="description"
-    content="Coverwall turns a Spotify playlist into an album cover wall: every cover once, sized by track count, in a classic, heart, circle, diamond or hexagon shape."
-  />
+  <meta name="description" content="Groove is a Spotify toolbox: album cover walls, playlist analysis, and top charts that merge versions of the same song and reward the music you play steadily." />
 
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="manifest" href="/manifest.webmanifest" />
-  <meta name="apple-mobile-web-app-title" content="Coverwall" />
+  <meta name="apple-mobile-web-app-title" content="Groove" />
+
+  <!--
+    Loading screen. The app stays hidden until main.js has rendered the
+    first view and adds the "ready" class, so nothing flickers while the
+    styles, icons and texts are being applied.
+  -->
+  <style>
+    html, body { margin: 0; background: #0e0e0e; color: #f2f2f2; }
+    html:not(.ready) .app { visibility: hidden; }
+
+    /* No transitions while styles first apply: otherwise buttons fade
+       from the browser's default light grey to the dark theme. */
+    html:not(.ready) *, html:not(.ready) *::before { transition: none !important; }
+    html.ready .boot { display: none; }
+
+    .boot {
+      position: fixed;
+      inset: 0;
+      display: grid;
+      place-content: center;
+      justify-items: center;
+      gap: 14px;
+      font: 12px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #727272;
+    }
+
+    .boot-disc {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: radial-gradient(circle, #1ed760 0 4px, #0e0e0e 4.5px 5.5px, #1ed760 6px 8px, #081b0e 8.5px);
+      box-shadow: 0 0 0 1px #2a2a2a;
+      animation: boot-spin 1.2s linear infinite;
+      position: relative;
+    }
+
+    .boot-disc::after {
+      content: "";
+      position: absolute;
+      inset: 4px;
+      border-radius: 50%;
+      border: 2px solid transparent;
+      border-top-color: #1ed76066;
+    }
+
+    @keyframes boot-spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .boot-disc { animation: none; } }
+  </style>
 </head>
 
 <body>
+  <div class="boot" role="status">
+    <div class="boot-disc"></div>
+    <span id="bootText">Loading…</span>
+  </div>
+
+  <script>
+    // Loading text in the saved / browser language, before any module runs.
+    (() => {
+      const lang = localStorage.getItem("sat_lang") || (navigator.language || "").slice(0, 2);
+      if (lang === "zh") document.getElementById("bootText").textContent = "加载中…";
+
+      // Never leave the user on the loading screen if a script fails.
+      setTimeout(() => document.documentElement.classList.add("ready"), 10000);
+    })();
+  </script>
+
   <div class="app">
 
     <header class="topbar">
       <div class="brand">
-        <img class="brand-mark" src="/icon.svg" alt="" />
+        <img class="brand-mark" src="/icon.svg" alt="" width="38" height="38" />
         <div>
-          <b>Coverwall</b>
+          <b>Groove</b>
           <small data-i18n="tagline"></small>
         </div>
       </div>
 
+      <nav id="tabs" class="tabs" role="tablist">
+        <button class="tab" type="button" role="tab" data-view="wall"><i data-icon="wall"></i><span data-i18n="nav_wall"></span></button>
+        <button class="tab" type="button" role="tab" data-view="analysis"><i data-icon="chart"></i><span data-i18n="nav_analysis"></span></button>
+        <button class="tab" type="button" role="tab" data-view="top"><i data-icon="trophy"></i><span data-i18n="nav_top"></span></button>
+      </nav>
+
       <div class="topbar-actions">
         <span id="spotifyStatus" class="status-pill" data-i18n="spotifyConnected" hidden></span>
-        <button id="langBtn" class="button" type="button" data-i18n-title="switchLanguageTitle"><i data-icon="language"></i><span data-i18n="switchLanguage"></span></button>
+        <button id="langBtn" class="button ghost" type="button" data-i18n-title="switchLanguageTitle"><i data-icon="language"></i><span data-i18n="switchLanguage"></span></button>
       </div>
     </header>
 
-    <!-- Import -->
-    <section class="import-card">
-      <div class="section-heading">
-        <b data-i18n="importHeading"></b>
+    <!-- Current collection + import (cover wall and analysis) -->
+    <section id="importCard" class="card source-card">
+      <div class="source-head">
+        <div class="source-title">
+          <small class="eyebrow" data-i18n="collectionLabel"></small>
+          <h1 id="playlistName"></h1>
+          <p class="source-meta">
+            <span id="trackCount">0</span> <span data-i18n="tracksUnit"></span> ·
+            <span id="albumCount">0</span> <span data-i18n="albumsUnit"></span> ·
+            <span id="artistCount">0</span> <span data-i18n="artistsUnit"></span>
+          </p>
+        </div>
       </div>
 
       <div class="import-row">
@@ -53,138 +128,205 @@
           data-i18n-title="playlistPlaceholder"
         />
         <button id="importBtn" class="button primary" type="button"><i data-icon="import"></i><span data-i18n="importButton"></span></button>
-        <button id="demoBtn" class="button" type="button"><i data-icon="sample"></i><span data-i18n="sampleButton"></span></button>
       </div>
 
-      <p class="fine-print">
-        <span data-i18n="importNote"></span>
-        <button id="clientIdBtn" class="link-button" type="button"></button>
-        <button id="disconnectBtn" class="link-button" type="button" data-i18n="disconnect" hidden></button>
-      </p>
-    </section>
-
-    <!-- Playlist summary -->
-    <section class="playlist-head">
-      <div>
-        <small data-i18n="playlistLabel"></small>
-        <h1 id="playlistName"></h1>
-      </div>
-
-      <div class="history">
-        <button id="undoBtn" class="button" type="button" disabled><i data-icon="undo"></i><span data-i18n="undo"></span></button>
-        <button id="redoBtn" class="button" type="button" disabled><i data-icon="redo"></i><span data-i18n="redo"></span></button>
-      </div>
-    </section>
-
-    <section class="stats">
-      <div><small data-i18n="tracks"></small><b id="trackCount">0</b></div>
-      <div><small data-i18n="albums"></small><b id="albumCount">0</b></div>
-      <div><small data-i18n="artists"></small><b id="artistCount">0</b></div>
-    </section>
-
-    <main class="workspace">
-
-      <!-- Cover wall -->
-      <section class="canvas-column">
-        <div class="section-heading">
-          <b data-i18n="wallHeading"></b>
-          <span id="gridInfo"></span>
+      <div class="source-row">
+        <div class="chips">
+          <button id="savedAlbumsBtn" class="button small" type="button"><i data-icon="disc"></i><span data-i18n="savedAlbums"></span></button>
+          <button id="likedSongsBtn" class="button small" type="button"><i data-icon="heart"></i><span data-i18n="likedSongs"></span></button>
+          <button id="demoBtn" class="button small" type="button"><i data-icon="sample"></i><span data-i18n="sampleButton"></span></button>
         </div>
 
-        <div id="treemap" class="mosaic"></div>
+        <p class="fine-print">
+          <span data-i18n="importNote"></span>
+          <button id="clientIdBtn" class="link-button" type="button"></button>
+          <button id="disconnectBtn" class="link-button" type="button" data-i18n="disconnect" hidden></button>
+        </p>
+      </div>
+    </section>
 
-        <div class="toolbar">
-          <div id="shapePicker" class="segmented" role="radiogroup" data-i18n-title="shapeLabel"></div>
-          <button id="shuffleBtn" class="button" type="button"><i data-icon="shuffle"></i><span data-i18n="shuffle"></span></button>
-          <button id="mergeBtn" class="button" type="button"><i data-icon="merge"></i><span data-i18n="mergeSimilar"></span></button>
-        </div>
-      </section>
-
-      <aside class="sidebar">
-
-        <!-- Editor -->
-        <section class="panel">
-          <div class="section-heading">
-            <b data-i18n="editHeading"></b>
+    <!-- Cover wall -->
+    <div id="view-wall" class="view">
+      <div class="workspace">
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">
+              <b data-i18n="wallHeading"></b>
+              <span id="gridInfo" class="muted"></span>
+            </div>
+            <div class="button-group">
+              <button id="undoBtn" class="button ghost icon-only" type="button" data-i18n-title="undo" disabled><i data-icon="undo"></i></button>
+              <button id="redoBtn" class="button ghost icon-only" type="button" data-i18n-title="redo" disabled><i data-icon="redo"></i></button>
+            </div>
           </div>
 
-          <p id="emptyInspector" class="hint" data-i18n="editEmpty"></p>
-
-          <div id="inspector" hidden>
-            <div id="selectedArt" class="selected-art"></div>
-
-            <h3 id="selectedTitle"></h3>
-            <p id="selectedArtist" class="muted"></p>
-
-            <div id="versionPicker" class="versions" hidden>
-              <span class="field-label" data-i18n="coverVersion"></span>
-              <div id="versionList" class="version-list"></div>
-              <button id="splitBtn" class="link-button" type="button"><i data-icon="split"></i><span data-i18n="splitVersions"></span></button>
+          <div class="toolbar">
+            <div id="shapePicker" class="segmented" role="radiogroup" data-i18n-title="shapeLabel"></div>
+            <div class="button-group">
+              <button id="shuffleBtn" class="button" type="button"><i data-icon="shuffle"></i><span data-i18n="shuffle"></span></button>
+              <button id="mergeBtn" class="button" type="button"><i data-icon="merge"></i><span data-i18n="mergeSimilar"></span></button>
             </div>
+          </div>
 
-            <label for="weightRange" class="field-label">
-              <span data-i18n="weight"></span>
-              <input id="weightNumber" type="number" min="1" max="10000" value="1" data-i18n-title="weight" />
+          <div id="treemap" class="mosaic"></div>
+        </section>
+
+        <aside class="sidebar">
+          <section class="card">
+            <div class="card-head"><b data-i18n="editHeading"></b></div>
+
+            <p id="emptyInspector" class="hint" data-i18n="editEmpty"></p>
+
+            <div id="inspector" hidden>
+              <div id="selectedArt" class="selected-art"></div>
+
+              <h3 id="selectedTitle"></h3>
+              <p id="selectedArtist" class="muted"></p>
+
+              <div id="versionPicker" class="versions" hidden>
+                <span class="field-label" data-i18n="coverVersion"></span>
+                <div id="versionList" class="version-list"></div>
+                <button id="splitBtn" class="link-button" type="button"><i data-icon="split"></i><span data-i18n="splitVersions"></span></button>
+              </div>
+
+              <label for="weightRange" class="field-label">
+                <span data-i18n="weight"></span>
+                <input id="weightNumber" type="number" min="1" max="10000" value="1" data-i18n-title="weight" />
+              </label>
+              <input id="weightRange" type="range" min="1" max="100" value="1" />
+
+              <p id="areaInfo" class="hint"></p>
+
+              <div class="button-pair">
+                <button id="resetWeightBtn" class="button" type="button"><i data-icon="reset"></i><span data-i18n="resetWeight"></span></button>
+                <button id="hideBtn" class="button" type="button"><i id="hideIcon" data-icon="hide"></i><span id="hideLabel"></span></button>
+              </div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head"><b data-i18n="settingsHeading"></b></div>
+
+            <label class="check">
+              <input id="labelsCheck" type="checkbox" />
+              <span data-i18n="showLabels"></span>
             </label>
-            <input id="weightRange" type="range" min="1" max="100" value="1" />
 
-            <p id="areaInfo" class="hint"></p>
+            <button id="resetAllBtn" class="button full" type="button"><i data-icon="reset"></i><span data-i18n="resetAll"></span></button>
+          </section>
 
-            <div class="button-pair">
-              <button id="resetWeightBtn" class="button" type="button"><i data-icon="reset"></i><span data-i18n="resetWeight"></span></button>
-              <button id="hideBtn" class="button" type="button"><i id="hideIcon" data-icon="hide"></i><span id="hideLabel"></span></button>
+          <section class="card">
+            <div class="card-head"><b data-i18n="exportHeading"></b></div>
+
+            <div class="stack">
+              <button id="exportPngBtn" class="button primary" type="button"><i data-icon="download"></i><span data-i18n="exportPng"></span></button>
+              <button id="saveLayoutBtn" class="button" type="button"><i data-icon="fileDown"></i><span data-i18n="saveJson"></span></button>
+              <label class="button">
+                <i data-icon="fileUp"></i><span data-i18n="loadJson"></span>
+                <input id="loadLayoutInput" type="file" accept=".json,application/json" hidden />
+              </label>
             </div>
-          </div>
-        </section>
-
-        <!-- Display -->
-        <section class="panel settings">
-          <div class="section-heading">
-            <b data-i18n="settingsHeading"></b>
-          </div>
-
-          <label class="check">
-            <input id="labelsCheck" type="checkbox" />
-            <span data-i18n="showLabels"></span>
-          </label>
-
-          <button id="resetAllBtn" class="button full" type="button"><i data-icon="reset"></i><span data-i18n="resetAll"></span></button>
-        </section>
-
-        <!-- Export -->
-        <section class="panel">
-          <div class="section-heading">
-            <b data-i18n="exportHeading"></b>
-          </div>
-
-          <button id="exportPngBtn" class="button primary full" type="button"><i data-icon="download"></i><span data-i18n="exportPng"></span></button>
-          <button id="saveLayoutBtn" class="button full" type="button"><i data-icon="fileDown"></i><span data-i18n="saveJson"></span></button>
-
-          <label class="button full upload-label">
-            <i data-icon="fileUp"></i><span data-i18n="loadJson"></span>
-            <input id="loadLayoutInput" type="file" accept=".json,application/json" hidden />
-          </label>
-        </section>
-      </aside>
-    </main>
-
-    <section class="panel album-panel">
-      <div class="section-heading">
-        <b data-i18n="albumListHeading"></b>
-        <span id="shownCount"></span>
+          </section>
+        </aside>
       </div>
 
-      <div id="albumList" class="album-list"></div>
+      <section class="card">
+        <div class="card-head">
+          <b data-i18n="albumListHeading"></b>
+          <span id="shownCount" class="muted"></span>
+        </div>
+
+        <div id="albumList" class="album-list"></div>
+      </section>
+    </div>
+
+    <!-- Analysis -->
+    <section id="view-analysis" class="view" hidden>
+      <p id="analysisEmpty" class="empty-state" hidden></p>
+      <div id="analysisBody"></div>
+    </section>
+
+    <!-- Top charts -->
+    <section id="view-top" class="view" hidden>
+      <div class="page-head">
+        <div>
+          <small class="eyebrow" data-i18n="nav_top"></small>
+          <h1 data-i18n="topHeading"></h1>
+        </div>
+
+        <div class="button-group">
+          <button id="topRefreshBtn" class="button" type="button"><i data-icon="reset"></i><span data-i18n="refresh"></span></button>
+          <button id="topToWallBtn" class="button" type="button"><i data-icon="wall"></i><span data-i18n="toWall"></span></button>
+        </div>
+      </div>
+
+      <div id="topSignIn" class="empty-state" hidden>
+        <p data-i18n="topSignIn"></p>
+        <button id="topSignInBtn" class="button primary" type="button"><i data-icon="import"></i><span data-i18n="signIn"></span></button>
+      </div>
+
+      <div id="topContent" class="workspace">
+        <section class="card">
+          <div class="toolbar">
+            <div id="topTypePicker" class="segmented" role="radiogroup"></div>
+            <div id="topRangePicker" class="segmented" role="radiogroup"></div>
+          </div>
+
+          <div id="customRange" class="custom-range" hidden>
+            <label><span data-i18n="rangeFrom"></span><input id="rangeFrom" type="date" /></label>
+            <label><span data-i18n="rangeTo"></span><input id="rangeTo" type="date" /></label>
+          </div>
+
+          <p id="topNote" class="note"></p>
+          <ol id="topList" class="rank-list"></ol>
+        </section>
+
+        <aside class="sidebar">
+          <section class="card">
+            <div class="card-head"><b data-i18n="methodHeading"></b></div>
+
+            <label class="check">
+              <input id="dynamicCheck" type="checkbox" />
+              <span data-i18n="dynamicToggle"></span>
+            </label>
+
+            <div id="stabilityControls">
+              <label for="stabilityRange" class="field-label">
+                <span data-i18n="stabilityWeight"></span>
+                <output id="stabilityOutput"></output>
+              </label>
+              <input id="stabilityRange" type="range" min="0.25" max="2" step="0.25" />
+              <p id="stabilityHint" class="hint"></p>
+            </div>
+
+            <p class="hint" data-i18n="methodExplain"></p>
+          </section>
+
+          <section class="card">
+            <div class="card-head"><b data-i18n="compareLabel"></b></div>
+            <select id="topCompare" class="select"></select>
+          </section>
+
+          <section class="card">
+            <div class="card-head"><b data-i18n="historyHeading"></b></div>
+            <p id="historySummary" class="hint"></p>
+            <div class="button-pair">
+              <button id="historyJsonBtn" class="button" type="button"><i data-icon="fileDown"></i><span data-i18n="exportJson"></span></button>
+              <button id="historyCsvBtn" class="button" type="button"><i data-icon="fileDown"></i><span data-i18n="exportCsv"></span></button>
+              <label class="button">
+                <i data-icon="fileUp"></i><span data-i18n="importHistory"></span>
+                <input id="historyImportInput" type="file" accept=".json,application/json" hidden />
+              </label>
+              <button id="historyClearBtn" class="button" type="button"><i data-icon="trash"></i><span data-i18n="clearHistory"></span></button>
+            </div>
+          </section>
+        </aside>
+      </div>
     </section>
 
     <footer>
       <span data-i18n="footer"></span>
-      <a
-        class="repo-link"
-        href="https://github.com/GetawayCar1024/Coverwall"
-        target="_blank"
-        rel="noopener"
-      >
+      <a class="repo-link" href="https://github.com/GetawayCar1024/Groove" target="_blank" rel="noopener">
         <i data-icon="github"></i>
         GitHub
       </a>

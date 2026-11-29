@@ -25,7 +25,7 @@ const EDITION_WORDS = new RegExp(
 // as the same artwork.
 const HASH_THRESHOLD = 10;
 
-function simplify(text) {
+export function simplify(text) {
   return String(text || "")
     .toLowerCase()
     .normalize("NFKD")

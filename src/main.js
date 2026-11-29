@@ -18,8 +18,15 @@ import {
   disconnect,
   loginWithSpotify,
   handleOAuthCallback,
-  NotConnectedError
+  hasScope,
+  fetchSavedAlbums,
+  fetchLikedSongs,
+  NotConnectedError,
+  MissingScopeError
 } from "./spotify.js";
+
+import { renderAnalysis } from "./analysis-view.js";
+import * as topView from "./top-view.js";
 
 import {
   hashCovers,
@@ -45,6 +52,7 @@ import "./style.css";
 const $ = id => document.getElementById(id);
 
 const PENDING_IMPORT_KEY = "sat_pending_playlist";
+const VIEWS = ["wall", "analysis", "top"];
 const HISTORY_LIMIT = 40;
 
 // --------------------------------------------------
@@ -69,8 +77,32 @@ const DEMO_PLAYLIST = {
     ["Discovery", "Daft Punk", 1, "discovery"],
     ["Vespertine", "Björk", 1, "vespertine"],
     ["Selected Ambient Works", "Aphex Twin", 1, "selected-ambient-works"]
-  ]
+  ],
+  // Release years, for the analysis view.
+  years: [2015, 2016, 2015, 2009, 2016, 2015, 2017, 2013, 2017, 2001, 2001, 1992]
 };
+
+// Placeholder songs so the sample playlist can be analyzed too.
+function demoTracks() {
+  return DEMO_PLAYLIST.albums.flatMap(([title, artist, count], a) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `demo-${a}-${i}`,
+      name: `${title} ${["I", "II", "III", "IV", "V"][i]}`,
+      artists: [{ id: artist, name: artist }],
+      isrc: "",
+      durationMs: 180000 + ((a * 7 + i * 13) % 9) * 20000,
+      explicit: a === 1 && i < 2,
+      albumId: `demo-${a}`,
+      albumName: title,
+      albumArtist: artist,
+      albumType: "album",
+      releaseDate: `${DEMO_PLAYLIST.years[a]}-01-01`,
+      image: demoCover(DEMO_PLAYLIST.albums[a][3]),
+      url: "",
+      addedAt: ""
+    }))
+  );
+}
 
 // --------------------------------------------------
 // State
@@ -82,8 +114,17 @@ const state = {
   trackCount: 0,
   layoutSeed: randomSeed(),
   shape: "classic",
-  selectedId: null
+  selectedId: null,
+  collectionId: 0
 };
+
+// Per-song data of each import, for the analysis view. Kept outside the
+// undo snapshots (it can be thousands of songs); `state.collectionId`
+// points at the one that belongs to the current albums.
+const collections = new Map();
+let nextCollectionId = 1;
+
+let currentView = "wall";
 
 let showLabels = false;
 
@@ -127,13 +168,62 @@ function selectAlbum(id) {
   render();
 }
 
-function setPlaylist({ name, trackCount, albums }) {
+function setPlaylist({ name, trackCount, albums, tracks = [] }) {
+  const id = nextCollectionId++;
+  collections.set(id, tracks);
+
   state.albums = albums;
   state.playlistName = name;
   state.trackCount = trackCount;
   state.selectedId = null;
   state.layoutSeed = randomSeed();
+  state.collectionId = id;
 }
+
+function currentTracks() {
+  return collections.get(state.collectionId) || [];
+}
+
+// --------------------------------------------------
+// Views
+// --------------------------------------------------
+
+function showView(name) {
+  currentView = VIEWS.includes(name) ? name : "wall";
+
+  for (const view of VIEWS) $(`view-${view}`).hidden = view !== currentView;
+
+  for (const tab of document.querySelectorAll("#tabs .tab")) {
+    const active = tab.dataset.view === currentView;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+  }
+
+  // The import box feeds the cover wall and the analysis.
+  $("importCard").hidden = currentView === "top";
+
+  if (location.hash.slice(1) !== currentView) {
+    history.replaceState(null, "", `#${currentView}`);
+  }
+
+  renderCurrentView();
+}
+
+function renderCurrentView() {
+  if (currentView === "analysis") {
+    renderAnalysis({ name: state.playlistName, tracks: currentTracks() });
+  } else if (currentView === "top") {
+    topView.show();
+  } else {
+    render();
+  }
+}
+
+for (const tab of document.querySelectorAll("#tabs .tab")) {
+  tab.addEventListener("click", () => showView(tab.dataset.view));
+}
+
+window.addEventListener("hashchange", () => showView(location.hash.slice(1)));
 
 // Run an async action with a busy label on its button.
 async function withBusyButton(button, busyKey, action) {
@@ -422,7 +512,7 @@ new ResizeObserver(() => {
 }).observe($("treemap"));
 
 onLanguageChange(() => {
-  render();
+  renderCurrentView();
   renderSpotifyStatus();
 });
 
@@ -577,10 +667,11 @@ function loadDemo() {
       hidden: false,
       manual: false,
       source: "demo"
-    }))
+    })),
+    tracks: demoTracks()
   });
 
-  render();
+  renderCurrentView();
 }
 
 $("demoBtn").onclick = () => {
@@ -621,33 +712,29 @@ $("clientIdBtn").onclick = () => {
   toast(t(value.trim() ? "clientIdSet" : "clientIdReset"));
 };
 
-async function startLogin(input) {
-  sessionStorage.setItem(PENDING_IMPORT_KEY, input);
+// What to do after the Spotify sign-in redirect comes back.
+async function startLogin(pending) {
+  sessionStorage.setItem(PENDING_IMPORT_KEY, JSON.stringify({ ...pending, view: currentView }));
   toast(t("redirecting"));
   await loginWithSpotify();
 }
 
-async function importLinks(input) {
-  if (!hasSpotifyLinks(parseSpotifyLinks(input))) {
-    toast(t("invalidUrl"));
+/**
+ * Run an import: sign in first if needed (or if the token lacks a
+ * newer scope), show progress on the button, then load the result.
+ */
+async function runImport(button, pending, fetcher, scope = "") {
+  if (!isConnected() || (scope && !hasScope(scope))) {
+    await startLogin(pending);
     return;
   }
 
-  // Not signed in: remember the input and come back after login.
-  if (!isConnected()) {
-    await startLogin(input);
-    return;
-  }
-
-  const button = $("importBtn");
   const label = button.querySelector("[data-i18n]");
 
   await withBusyButton(button, "loading", async () => {
     try {
-      const result = await fetchCollection(input, {
-        onProgress: (done, total) => {
-          label.textContent = t("loadingProgress", { done, total });
-        }
+      const result = await fetcher((done, total) => {
+        label.textContent = t("loadingProgress", { done, total });
       });
 
       if (!result.albums.length) {
@@ -661,10 +748,11 @@ async function importLinks(input) {
       setPlaylist({
         name,
         trackCount: result.trackCount,
-        albums: result.albums.map(album => ({ ...album, source: "spotify" }))
+        albums: result.albums.map(album => ({ ...album, source: "spotify" })),
+        tracks: result.tracks
       });
 
-      render();
+      renderCurrentView();
 
       toast(
         result.skippedPlaylists
@@ -672,9 +760,9 @@ async function importLinks(input) {
           : t("imported", { name })
       );
     } catch (error) {
-      // Session expired: sign in again and resume.
-      if (error instanceof NotConnectedError) {
-        await startLogin(input);
+      // Session expired or missing permission: sign in again and resume.
+      if (error instanceof NotConnectedError || error instanceof MissingScopeError) {
+        await startLogin(pending);
         return;
       }
 
@@ -685,6 +773,27 @@ async function importLinks(input) {
   });
 }
 
+function importLinks(input) {
+  if (!hasSpotifyLinks(parseSpotifyLinks(input))) {
+    toast(t("invalidUrl"));
+    return;
+  }
+
+  return runImport($("importBtn"), { kind: "links", value: input }, onProgress =>
+    fetchCollection(input, { onProgress })
+  );
+}
+
+const importSavedAlbums = () =>
+  runImport($("savedAlbumsBtn"), { kind: "saved-albums" }, onProgress =>
+    fetchSavedAlbums({ onProgress }), "user-library-read");
+
+const importLikedSongs = () =>
+  runImport($("likedSongsBtn"), { kind: "liked-songs" }, onProgress =>
+    fetchLikedSongs({ onProgress }), "user-library-read");
+
+$("savedAlbumsBtn").onclick = importSavedAlbums;
+$("likedSongsBtn").onclick = importLikedSongs;
 $("importBtn").onclick = () => importLinks($("playlistUrl").value.trim());
 
 $("playlistUrl").addEventListener("keydown", e => {
@@ -712,13 +821,13 @@ function safeFilename(name) {
       .replace(/[\\/:*?"<>|]+/g, "")
       .trim()
       .replace(/\s+/g, "-")
-      .slice(0, 80) || "Coverwall"
+      .slice(0, 80) || "Groove"
   );
 }
 
 $("saveLayoutBtn").onclick = () => {
   const payload = {
-    app: "Coverwall",
+    app: "Groove",
     version: 4,
     layoutSeed: state.layoutSeed,
     shape: state.shape,
@@ -728,7 +837,9 @@ $("saveLayoutBtn").onclick = () => {
     albums: state.albums.map(
       ({ id, title, artist, count, weight, hidden, manual, image, spotifyUrl, source, variants }) =>
         ({ id, title, artist, count, weight, hidden, manual, image, spotifyUrl, source, variants })
-    )
+    ),
+    // Per-song data, so the analysis still works after loading the file.
+    tracks: currentTracks()
   };
 
   downloadBlob(
@@ -766,10 +877,11 @@ $("loadLayoutInput").onchange = async e => {
     }));
 
     setPlaylist({
-      name: data.playlistName || "Coverwall",
+      name: data.playlistName || "Groove",
       trackCount:
         data.trackCount || albums.reduce((sum, album) => sum + album.count, 0),
-      albums
+      albums,
+      tracks: Array.isArray(data.tracks) ? data.tracks : []
     });
 
     if (Number.isInteger(data.layoutSeed)) state.layoutSeed = data.layoutSeed;
@@ -778,7 +890,7 @@ $("loadLayoutInput").onchange = async e => {
     showLabels = !!data.showLabels;
     $("labelsCheck").checked = showLabels;
 
-    render();
+    renderCurrentView();
     toast(t("layoutLoaded"));
   } catch (error) {
     toast(error.message);
@@ -813,12 +925,51 @@ $("exportPngBtn").onclick = () => {
 // Startup
 // --------------------------------------------------
 
+function readPending() {
+  const raw = sessionStorage.getItem(PENDING_IMPORT_KEY);
+  sessionStorage.removeItem(PENDING_IMPORT_KEY);
+
+  if (!raw) return null;
+
+  try {
+    const pending = JSON.parse(raw);
+    if (pending?.kind) return pending;
+  } catch {
+    // Older builds stored the pasted links as plain text.
+  }
+
+  return { kind: "links", value: raw, view: "wall" };
+}
+
+async function resumePending(pending) {
+  if (!pending || !isConnected()) return;
+
+  if (pending.kind === "links") {
+    $("playlistUrl").value = pending.value;
+    await importLinks(pending.value);
+  } else if (pending.kind === "saved-albums") {
+    await importSavedAlbums();
+  } else if (pending.kind === "liked-songs") {
+    await importLikedSongs();
+  }
+  // "top" needs nothing: showing the view loads the chart.
+}
+
+// Reveal the page (index.html keeps it behind a loading screen).
+function reveal() {
+  document.documentElement.classList.add("ready");
+}
+
 async function init() {
   renderIcons();
   applyTranslations();
-  loadDemo();
-  renderSpotifyStatus();
 
+  topView.initTop({ toast, startLogin, downloadBlob, makeWall });
+
+  loadDemo();
+
+  // Coming back from the Spotify sign-in: finish it before showing
+  // anything, so a view never flashes its signed-out state.
   try {
     if (await handleOAuthCallback()) toast(t("connected"));
   } catch (error) {
@@ -827,14 +978,21 @@ async function init() {
 
   renderSpotifyStatus();
 
-  const pending = sessionStorage.getItem(PENDING_IMPORT_KEY);
+  const pending = readPending();
 
-  if (pending) {
-    sessionStorage.removeItem(PENDING_IMPORT_KEY);
-    $("playlistUrl").value = pending;
+  showView(pending?.view || location.hash.slice(1));
 
-    if (isConnected()) await importLinks(pending);
-  }
+  // Wait one frame so the first render is laid out before it appears.
+  requestAnimationFrame(reveal);
+
+  await resumePending(pending);
+}
+// Top charts -> cover wall.
+function makeWall(collection) {
+  snapshot();
+  setPlaylist(collection);
+  showView("wall");
+  toast(t("imported", { name: collection.name }));
 }
 
 init();

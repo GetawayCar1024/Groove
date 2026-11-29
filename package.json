@@ -1,11 +1,11 @@
 {
-  "name": "coverwall",
-  "version": "2.0.0",
+  "name": "groove",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
-  "description": "Turn a Spotify playlist into an album cover wall.",
+  "description": "A Spotify toolbox: cover walls, playlist analysis and top charts.",
   "license": "MIT",
-  "repository": "github:GetawayCar1024/Coverwall",
+  "repository": "github:GetawayCar1024/Groove",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
