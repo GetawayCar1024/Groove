@@ -140,6 +140,28 @@ export function localDate(date = new Date()) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+const snapshotId = s => `${s.date}|${s.type}|${s.range}`;
+
+function parseHistoryFile(text) {
+  let data;
+
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = null;
+  }
+
+  if (!FORMATS.includes(data?.format) || !Array.isArray(data.snapshots)) {
+    throw new Error("invalid history file");
+  }
+
+  const snapshots = data.snapshots
+    .filter(s => s?.date && s.type && s.range && Array.isArray(s.keys))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  return { items: data.items && typeof data.items === "object" ? data.items : {}, snapshots };
+}
+
 function emptyHistory() {
   return { format: FORMAT, version: 1, items: {}, snapshots: [] };
 }
@@ -256,30 +278,69 @@ export class RankHistory {
     return rows.map(row => row.map(cell).join(",")).join("\n");
   }
 
-  /** Merge an exported file; existing snapshots for the same day win. Returns how many were added. */
-  import(text) {
-    const incoming = JSON.parse(text);
+  /**
+   * What importing `text` would do: how many snapshots the file has,
+   * how many are new here and how many clash with a saved day.
+   */
+  inspect(text) {
+    const snapshots = parseHistoryFile(text).snapshots;
+    const existing = new Set(this.data.snapshots.map(snapshotId));
+    const overlap = snapshots.filter(s => existing.has(snapshotId(s))).length;
 
-    if (!FORMATS.includes(incoming?.format) || !Array.isArray(incoming.snapshots)) {
-      throw new Error("invalid history file");
+    return {
+      total: snapshots.length,
+      overlap,
+      fresh: snapshots.length - overlap,
+      from: snapshots[0]?.date || "",
+      to: snapshots.at(-1)?.date || ""
+    };
+  }
+
+  /**
+   * Import an exported file.
+   *   "keep"      merge; for a day saved both here and in the file, keep ours
+   *   "overwrite" merge; for such a day, take the file's
+   *   "replace"   drop everything here and use the file
+   * Returns { added, replaced }.
+   */
+  import(text, mode = "keep") {
+    const incoming = parseHistoryFile(text);
+
+    if (mode === "replace") {
+      this.data = { format: FORMAT, version: 1, items: incoming.items, snapshots: incoming.snapshots };
+      this.persist();
+      return { added: incoming.snapshots.length, replaced: 0 };
     }
 
-    const id = s => `${s.date}|${s.type}|${s.range}`;
-    const existing = new Set(this.data.snapshots.map(id));
+    const index = new Map(this.data.snapshots.map((s, i) => [snapshotId(s), i]));
     let added = 0;
+    let replaced = 0;
 
     for (const snapshot of incoming.snapshots) {
-      if (!snapshot?.date || !Array.isArray(snapshot.keys) || existing.has(id(snapshot))) continue;
-      this.data.snapshots.push(snapshot);
-      existing.add(id(snapshot));
-      added++;
+      const at = index.get(snapshotId(snapshot));
+
+      if (at === undefined) {
+        index.set(snapshotId(snapshot), this.data.snapshots.push(snapshot) - 1);
+        added++;
+      } else if (mode === "overwrite") {
+        this.data.snapshots[at] = snapshot;
+        replaced++;
+      }
     }
 
-    this.data.items = { ...incoming.items, ...this.data.items };
+    this.data.items = mode === "overwrite"
+      ? { ...this.data.items, ...incoming.items }
+      : { ...incoming.items, ...this.data.items };
+
     this.data.snapshots.sort((a, b) => a.date.localeCompare(b.date));
     this.persist();
 
-    return added;
+    return { added, replaced };
+  }
+
+  /** Every saved date for a chart, newest first. */
+  dates(type, range) {
+    return this.list(type, range).map(s => s.date).reverse();
   }
 
   clear() {
@@ -423,6 +484,48 @@ export function customChart(history, type, from, to, kappa) {
   return {
     entries: applyFactors(entries, weeks, Math.max(0, kappa), (_, s) => s.mean),
     weeks: weeks.length
+  };
+}
+
+// --------------------------------------------------
+// Rank history of one entry
+// --------------------------------------------------
+
+/**
+ * Rows for a history table, newest first. `change` compares each day
+ * with the saved day before it:
+ *   { type: "up" | "down", delta } · { type: "same" } · { type: "new" }
+ *   { type: "out" } (dropped out of the top 100) · null (first day)
+ */
+export function rankRows(points) {
+  const rows = points.map((point, i) => {
+    const before = i > 0 ? points[i - 1].rank : undefined;
+    let change = null;
+
+    if (before === undefined) change = null;
+    else if (point.rank && !before) change = { type: "new" };
+    else if (!point.rank && before) change = { type: "out" };
+    else if (point.rank && before) {
+      const delta = before - point.rank;
+      change = delta > 0 ? { type: "up", delta } : delta < 0 ? { type: "down", delta: -delta } : { type: "same" };
+    }
+
+    return { ...point, change };
+  });
+
+  return rows.reverse();
+}
+
+/** Summary of a rank history: best and average rank, days in the chart. */
+export function summarizeRanks(points) {
+  const ranks = points.map(p => p.rank).filter(Boolean);
+
+  return {
+    days: points.length,
+    charted: ranks.length,
+    best: ranks.length ? Math.min(...ranks) : null,
+    average: ranks.length ? ranks.reduce((a, b) => a + b, 0) / ranks.length : null,
+    first: points.find(p => p.rank)?.date || null
   };
 }
 

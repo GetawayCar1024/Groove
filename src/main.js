@@ -22,8 +22,16 @@ import {
   fetchSavedAlbums,
   fetchLikedSongs,
   NotConnectedError,
-  MissingScopeError
+  MissingScopeError,
+  NotAllowedError,
+  isSetUp,
+  useBuiltInClientId,
+  isValidClientId,
+  getCustomClientId
 } from "./spotify.js";
+
+import { setupStaticSheet } from "./sheet.js";
+import { mergeCollections } from "./collection.js";
 
 import { renderAnalysis } from "./analysis-view.js";
 import * as topView from "./top-view.js";
@@ -52,7 +60,7 @@ import "./style.css";
 const $ = id => document.getElementById(id);
 
 const PENDING_IMPORT_KEY = "sat_pending_playlist";
-const VIEWS = ["wall", "analysis", "top"];
+const VIEWS = ["home", "wall", "analysis", "top"];
 const HISTORY_LIMIT = 40;
 
 // --------------------------------------------------
@@ -124,7 +132,7 @@ const state = {
 const collections = new Map();
 let nextCollectionId = 1;
 
-let currentView = "wall";
+let currentView = "home";
 
 let showLabels = false;
 
@@ -189,7 +197,9 @@ function currentTracks() {
 // --------------------------------------------------
 
 function showView(name) {
-  currentView = VIEWS.includes(name) ? name : "wall";
+  if (currentView === "top" && name !== "top") topView.hide();
+
+  currentView = VIEWS.includes(name) ? name : "home";
 
   for (const view of VIEWS) $(`view-${view}`).hidden = view !== currentView;
 
@@ -199,8 +209,8 @@ function showView(name) {
     tab.setAttribute("aria-selected", String(active));
   }
 
-  // The import box feeds the cover wall and the analysis.
-  $("importCard").hidden = currentView === "top";
+  // The current collection belongs to the cover wall and the analysis.
+  $("collectionBar").hidden = !["wall", "analysis"].includes(currentView);
 
   if (location.hash.slice(1) !== currentView) {
     history.replaceState(null, "", `#${currentView}`);
@@ -209,11 +219,23 @@ function showView(name) {
   renderCurrentView();
 }
 
+function renderCollectionBar() {
+  const { albums } = state;
+
+  $("playlistName").textContent = state.playlistName;
+  $("trackCount").textContent = state.trackCount;
+  $("albumCount").textContent = albums.length;
+  $("artistCount").textContent = new Set(albums.map(a => a.artist)).size;
+}
+
 function renderCurrentView() {
   if (currentView === "analysis") {
+    renderCollectionBar();
     renderAnalysis({ name: state.playlistName, tracks: currentTracks() });
   } else if (currentView === "top") {
     topView.show();
+  } else if (currentView === "home") {
+    renderHome();
   } else {
     render();
   }
@@ -290,10 +312,8 @@ $("redoBtn").onclick = () => {
 function render() {
   const { albums } = state;
 
-  $("playlistName").textContent = state.playlistName;
-  $("trackCount").textContent = state.trackCount;
-  $("albumCount").textContent = albums.length;
-  $("artistCount").textContent = new Set(albums.map(a => a.artist)).size;
+  renderCollectionBar();
+
   $("shownCount").textContent = t("shownCount", {
     shown: visibleAlbums().length,
     total: albums.length
@@ -652,8 +672,8 @@ $("mergeBtn").onclick = () =>
 // Demo
 // --------------------------------------------------
 
-function loadDemo() {
-  setPlaylist({
+function demoCollection() {
+  return {
     name: DEMO_PLAYLIST.name,
     trackCount: DEMO_PLAYLIST.trackCount,
     albums: DEMO_PLAYLIST.albums.map(([title, artist, count, seed], i) => ({
@@ -669,29 +689,100 @@ function loadDemo() {
       source: "demo"
     })),
     tracks: demoTracks()
-  });
+  };
+}
 
+function loadDemo() {
+  setPlaylist(demoCollection());
   renderCurrentView();
 }
 
 $("demoBtn").onclick = () => {
   snapshot();
-  loadDemo();
+  const { name, merged } = loadCollection(demoCollection());
+  renderCurrentView();
+  importSheet.close();
+  if (merged) toast(t("mergedInto", { name }));
 };
 
 // --------------------------------------------------
 // Spotify
 // --------------------------------------------------
 
+// The Spotify setup / account sheet. Spotify's Personal tier only lets
+// an app's owner and five allow-listed accounts use it, so the sheet
+// walks users through creating their own app and pasting its Client ID.
+const accountSheet = setupStaticSheet($("accountSheet"));
+const importSheet = setupStaticSheet($("importSheet"));
+
+// An action waiting for the setup to be completed (e.g. an import).
+let pendingAfterSetup = null;
+
 function renderSpotifyStatus() {
   const connected = isConnected();
 
-  $("spotifyStatus").hidden = !connected;
-  $("disconnectBtn").hidden = !connected;
-  $("clientIdBtn").textContent = t(
-    hasCustomClientId() ? "editOwnClientId" : "useOwnClientId"
-  );
+  $("accountBtn").classList.toggle("connected", connected);
+  $("accountLabel").textContent = t(connected ? "connectedShort" : isSetUp() ? "signIn" : "setUpSpotify");
+
+  $("accountStatus").hidden = !connected;
+  $("accountStatusText").textContent = t(hasCustomClientId() ? "connectedOwn" : "connectedBuiltin");
+
+  $("redirectUri").textContent = getRedirectUri();
+  $("clientIdInput").value = getCustomClientId();
+
+  renderHome();
 }
+
+function openAccountSheet(message = "") {
+  $("clientIdError").hidden = !message;
+  $("clientIdError").textContent = message;
+  renderSpotifyStatus();
+  if (!accountSheet.open) accountSheet.showModal();
+}
+
+accountSheet.addEventListener("close", () => {
+  pendingAfterSetup = null;
+});
+
+$("accountBtn").onclick = () => openAccountSheet();
+
+$("copyRedirectBtn").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(getRedirectUri());
+    toast(t("copied"));
+  } catch {
+    toast(getRedirectUri());
+  }
+};
+
+async function finishSetup() {
+  const pending = pendingAfterSetup || { kind: "none" };
+  pendingAfterSetup = null;
+  accountSheet.close();
+  await beginLogin(pending);
+}
+
+$("saveClientIdBtn").onclick = async () => {
+  const value = $("clientIdInput").value.trim();
+
+  if (!isValidClientId(value)) {
+    $("clientIdError").hidden = false;
+    $("clientIdError").textContent = t("clientIdInvalid");
+    return;
+  }
+
+  setCustomClientId(value);
+  await finishSetup();
+};
+
+$("clientIdInput").addEventListener("keydown", e => {
+  if (e.key === "Enter") $("saveClientIdBtn").click();
+});
+
+$("useBuiltinBtn").onclick = async () => {
+  useBuiltInClientId();
+  await finishSetup();
+};
 
 $("disconnectBtn").onclick = () => {
   disconnect();
@@ -699,21 +790,90 @@ $("disconnectBtn").onclick = () => {
   toast(t("disconnected"));
 };
 
-$("clientIdBtn").onclick = () => {
-  const value = prompt(
-    t("clientIdPrompt", { uri: getRedirectUri() }),
-    hasCustomClientId() ? localStorage.getItem("sat_client_id") : ""
-  );
+// --------------------------------------------------
+// Home
+// --------------------------------------------------
 
-  if (value === null) return;
+function renderHome() {
+  const connected = isConnected();
+  const setUp = isSetUp();
 
-  setCustomClientId(value);
-  renderSpotifyStatus();
-  toast(t(value.trim() ? "clientIdSet" : "clientIdReset"));
+  $("homeSetup").classList.toggle("ready", connected);
+  $("homeSetupTitle").textContent = t(connected ? "homeConnectedTitle" : "homeSetupTitle");
+  $("homeSetupText").textContent = t(connected ? (hasCustomClientId() ? "connectedOwn" : "connectedBuiltin") : "homeSetupText");
+  $("homeSetupBtn").textContent = t(connected ? "manage" : setUp ? "signIn" : "setUpSpotify");
+}
+
+$("homeSetupBtn").onclick = () => {
+  if (!isConnected() && isSetUp()) beginLogin({ kind: "none" });
+  else openAccountSheet();
 };
 
+for (const button of document.querySelectorAll("[data-go]")) {
+  button.addEventListener("click", () => showView(button.dataset.go));
+}
+
+$("openImportBtn").onclick = () => {
+  renderImportMode();
+  importSheet.showModal();
+};
+
+// Replace the current collection, or merge the import into it.
+const IMPORT_MODE_KEY = "groove_import_mode";
+let importMode = localStorage.getItem(IMPORT_MODE_KEY) === "merge" ? "merge" : "replace";
+
+function renderImportMode() {
+  const picker = $("importModePicker");
+
+  picker.replaceChildren(...["replace", "merge"].map(mode => {
+    const button = document.createElement("button");
+    const active = mode === importMode;
+
+    button.type = "button";
+    button.className = "segment";
+    button.classList.toggle("active", active);
+    button.setAttribute("role", "radio");
+    button.setAttribute("aria-checked", String(active));
+    button.textContent = t(`importMode_${mode}`);
+    button.addEventListener("click", () => {
+      importMode = mode;
+      localStorage.setItem(IMPORT_MODE_KEY, mode);
+      renderImportMode();
+    });
+
+    return button;
+  }));
+}
+
+/** Load an imported collection, replacing or merging per the chosen mode. */
+function loadCollection(collection) {
+  const merging = importMode === "merge" && state.albums.length;
+
+  const next = merging
+    ? mergeCollections(
+      { name: state.playlistName, trackCount: state.trackCount, albums: state.albums, tracks: currentTracks() },
+      collection
+    )
+    : collection;
+
+  setPlaylist(next);
+
+  return { name: next.name, merged: merging };
+}
 // What to do after the Spotify sign-in redirect comes back.
 async function startLogin(pending) {
+  // No Client ID chosen yet: set one up first, then continue.
+  if (!isSetUp()) {
+    if (importSheet.open) importSheet.close();
+    openAccountSheet();
+    pendingAfterSetup = pending;
+    return;
+  }
+
+  await beginLogin(pending);
+}
+
+async function beginLogin(pending) {
   sessionStorage.setItem(PENDING_IMPORT_KEY, JSON.stringify({ ...pending, view: currentView }));
   toast(t("redirecting"));
   await loginWithSpotify();
@@ -743,26 +903,32 @@ async function runImport(button, pending, fetcher, scope = "") {
 
       snapshot();
 
-      const name = result.name || t("defaultCollectionName");
-
-      setPlaylist({
-        name,
+      const { name, merged } = loadCollection({
+        name: result.name || t("defaultCollectionName"),
         trackCount: result.trackCount,
         albums: result.albums.map(album => ({ ...album, source: "spotify" })),
         tracks: result.tracks
       });
 
+      if (importSheet.open) importSheet.close();
       renderCurrentView();
 
       toast(
         result.skippedPlaylists
           ? t("importedSkipped", { name, count: result.skippedPlaylists })
-          : t("imported", { name })
+          : t(merged ? "mergedInto" : "imported", { name })
       );
     } catch (error) {
       // Session expired or missing permission: sign in again and resume.
       if (error instanceof NotConnectedError || error instanceof MissingScopeError) {
         await startLogin(pending);
+        return;
+      }
+
+      // This account isn't allowed to use the current Client ID.
+      if (error instanceof NotAllowedError) {
+        if (importSheet.open) importSheet.close();
+        openAccountSheet(error.message);
         return;
       }
 
@@ -964,7 +1130,7 @@ async function init() {
   renderIcons();
   applyTranslations();
 
-  topView.initTop({ toast, startLogin, downloadBlob, makeWall });
+  topView.initTop({ toast, startLogin, downloadBlob, makeWall, openAccount: openAccountSheet });
 
   loadDemo();
 
@@ -992,7 +1158,7 @@ function makeWall(collection) {
   snapshot();
   setPlaylist(collection);
   showView("wall");
-  toast(t("imported", { name: collection.name }));
+  toast(t("wallCreated", { name: collection.name }));
 }
 
 init();

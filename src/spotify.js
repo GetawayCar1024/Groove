@@ -56,6 +56,37 @@ export function hasCustomClientId() {
   return !!localStorage.getItem(CLIENT_ID_KEY);
 }
 
+export function getCustomClientId() {
+  return localStorage.getItem(CLIENT_ID_KEY) || "";
+}
+
+// Spotify's Personal tier: an app can only be used by its owner (who
+// needs Premium) and up to five allow-listed accounts. So everyone is
+// asked to bind their own Client ID; the built-in one is an explicit
+// opt-in for accounts the site owner has added.
+const BUILTIN_OK_KEY = "groove_builtin_ok";
+
+export function isSetUp() {
+  return hasCustomClientId() || localStorage.getItem(BUILTIN_OK_KEY) === "1";
+}
+
+export function useBuiltInClientId() {
+  localStorage.removeItem(CLIENT_ID_KEY);
+  localStorage.setItem(BUILTIN_OK_KEY, "1");
+  disconnect();
+}
+
+export function isValidClientId(value) {
+  return /^[0-9a-f]{32}$/i.test(String(value || "").trim());
+}
+
+export class NotAllowedError extends Error {
+  constructor() {
+    super(t("errNotAllowed"));
+    this.name = "NotAllowedError";
+  }
+}
+
 // Pass an empty value to go back to the built-in Client ID.
 export function setCustomClientId(clientId) {
   const value = String(clientId || "").trim();
@@ -64,6 +95,7 @@ export function setCustomClientId(clientId) {
     localStorage.setItem(CLIENT_ID_KEY, value);
   } else {
     localStorage.removeItem(CLIENT_ID_KEY);
+    if (value === DEFAULT_CLIENT_ID) localStorage.setItem(BUILTIN_OK_KEY, "1");
   }
 
   // Tokens belong to a specific app.
@@ -286,14 +318,19 @@ async function spotifyFetch(url, { allowNotFound = false } = {}) {
       headers: { Authorization: `Bearer ${token}` }
     });
 
-    // Rate limited: wait as told (development mode quotas are small).
-    if (response.status === 429 && attempt < 4) {
-      const seconds = Number(response.headers.get("Retry-After")) || 2 ** attempt;
-      await sleep(Math.min(30, seconds) * 1000);
-      continue;
-    }
+    const data = await response.clone().json().catch(() => ({}));
 
-    const data = await response.json().catch(() => ({}));
+    if (response.status === 429) {
+      // Account quota used up: retrying doesn't help, so stop.
+      if (data.error?.reason === "QUOTA_EXCEEDED") throw new Error(t("errQuota"));
+
+      // Short-term rate limit: wait as told, a few times.
+      if (attempt < 4) {
+        const seconds = Number(response.headers.get("Retry-After")) || 2 ** attempt;
+        await sleep(Math.min(30, seconds) * 1000);
+        continue;
+      }
+    }
 
     if (response.status === 401) {
       disconnect();
@@ -301,13 +338,22 @@ async function spotifyFetch(url, { allowNotFound = false } = {}) {
     }
 
     if (response.status === 403) {
-      if (/scope/i.test(data.error?.message || "")) throw new MissingScopeError();
-      throw new Error(t("errForbidden"));
+      const message = data.error?.message || "";
+
+      if (/scope/i.test(message)) throw new MissingScopeError();
+
+      // Personal-tier apps only serve their owner and up to five
+      // allow-listed accounts.
+      if (/not be registered|user management|dashboard/i.test(message) || !hasCustomClientId()) {
+        throw new NotAllowedError();
+      }
+
+      throw new ForbiddenError();
     }
 
     if (response.status === 404 || response.status === 400) {
       if (allowNotFound) return null;
-      throw new Error(t("errNotFound"));
+      throw new NotFoundError();
     }
 
     if (!response.ok) {
@@ -375,6 +421,20 @@ export function parseSpotifyLinks(text) {
 
 export function hasSpotifyLinks(links) {
   return LINK_TYPES.some(type => links[type].length);
+}
+
+export class ForbiddenError extends Error {
+  constructor() {
+    super(t("errForbidden"));
+    this.name = "ForbiddenError";
+  }
+}
+
+export class NotFoundError extends Error {
+  constructor() {
+    super(t("errNotFound"));
+    this.name = "NotFoundError";
+  }
 }
 
 export class PlaylistNotOwnedError extends Error {
@@ -525,21 +585,32 @@ async function readPlaylist(id, collector) {
   const url = `${API}/playlists/${encodeURIComponent(id)}`;
   const meta = await spotifyFetch(url);
 
-  // Since February 2026 Spotify only returns the contents of playlists
-  // the user owns or collaborates on; others come back as metadata only.
-  if (!meta.items && !meta.tracks) {
-    throw new PlaylistNotOwnedError(meta.name || "");
+  // Since December 2026 other people's public playlists can be read
+  // again; private or otherwise inaccessible ones still can't.
+  let read = 0;
+
+  try {
+    await readPages(`${url}/items?limit=50`, items => {
+      read += items.length;
+
+      for (const entry of items) {
+        const track = entry.item || entry.track;
+
+        if (track?.type === "track" && track.album) {
+          collector.addTrack(track, entry.added_at);
+        }
+      }
+    });
+  } catch (error) {
+    if (error instanceof ForbiddenError || error instanceof NotFoundError) {
+      throw new PlaylistNotOwnedError(meta.name || "");
+    }
+    throw error;
   }
 
-  await readPages(`${url}/items?limit=50`, items => {
-    for (const entry of items) {
-      const track = entry.item || entry.track;
-
-      if (track?.type === "track" && track.album) {
-        collector.addTrack(track, entry.added_at);
-      }
-    }
-  });
+  if (!read && !meta.items && !meta.tracks) {
+    throw new PlaylistNotOwnedError(meta.name || "");
+  }
 
   return meta.name;
 }
@@ -584,20 +655,19 @@ export async function fetchCollection(text, { onProgress = () => {} } = {}) {
     ...links.track.map(id => ({ type: "track", id }))
   ];
 
+  const total = lookups.length;
   let done = 0;
-  if (lookups.length) onProgress(0, lookups.length);
+  if (total) onProgress(0, total);
 
-  const results = await mapLimited(lookups, 4, async ({ type, id }) => {
-    const data = await spotifyFetch(
-      `${API}/${type}s/${encodeURIComponent(id)}`,
-      { allowNotFound: true }
-    );
+  const report = count => onProgress((done += count), total);
 
-    onProgress(++done, lookups.length);
+  const albums = await fetchMany("album", links.album, report);
+  const tracks = await fetchMany("track", links.track, report);
 
-    return data && { type, data };
-  });
-
+  const results = [
+    ...albums.map(data => data && { type: "album", data }),
+    ...tracks.map(data => data && { type: "track", data })
+  ];
   // Add in input order so the collection list follows the pasted order.
   for (const result of results) {
     if (!result) continue;
@@ -623,6 +693,45 @@ export async function fetchCollection(text, { onProgress = () => {} } = {}) {
   collection.skippedPlaylists = skippedPlaylists.length;
 
   return collection;
+}
+
+// Spotify's batch endpoints (restored for Personal apps in December
+// 2026): up to 20 albums or 50 tracks per request.
+const BATCH = { album: 20, track: 50 };
+
+/**
+ * Fetch catalog items by id, in order (null for unavailable ones).
+ * Uses the batch endpoint, and falls back to one request per item if
+ * the batch request is refused.
+ */
+async function fetchMany(type, ids, report = () => {}) {
+  const results = [];
+
+  for (let i = 0; i < ids.length; i += BATCH[type]) {
+    const chunk = ids.slice(i, i + BATCH[type]);
+    let items = null;
+
+    try {
+      const data = await spotifyFetch(`${API}/${type}s?ids=${chunk.map(encodeURIComponent).join(",")}`);
+      items = Array.isArray(data?.[`${type}s`]) ? data[`${type}s`] : null;
+    } catch (error) {
+      if (!(error instanceof ForbiddenError || error instanceof NotFoundError)) throw error;
+    }
+
+    if (!items) {
+      items = await mapLimited(chunk, 4, async id => {
+        const item = await spotifyFetch(`${API}/${type}s/${encodeURIComponent(id)}`, { allowNotFound: true });
+        report(1);
+        return item;
+      });
+    } else {
+      report(chunk.length);
+    }
+
+    results.push(...chunk.map((_, j) => items[j] || null));
+  }
+
+  return results;
 }
 
 // --------------------------------------------------

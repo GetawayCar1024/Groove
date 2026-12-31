@@ -139,8 +139,8 @@ test("history exports and imports without duplicating days", () => {
   const second = new RankHistory(memoryStorage());
   second.record("artists", "long_term", entries(["y", "x"]), new Date(2026, 0, 6));
 
-  assert.equal(second.import(first.export()), 1);
-  assert.equal(second.import(first.export()), 0, "importing twice adds nothing");
+  assert.deepEqual(second.import(first.export()), { added: 1, replaced: 0 });
+  assert.deepEqual(second.import(first.export()), { added: 0, replaced: 0 }, "importing twice adds nothing");
   assert.equal(second.list("artists", "long_term").length, 2);
 
   const csv = second.exportCsv().split("\n");
@@ -275,4 +275,56 @@ test("every visit in a week counts toward that week", () => {
   assert.equal(weeks.length, 1);
   assert.equal(weeks[0].snapshots.length, 3);
   assert.ok(Math.abs(weeklyValues(weeks, "a")[0] - 2 / 3) < 1e-12, "(1 + 0 + 1) / 3");
+});
+import { rankRows, summarizeRanks } from "../src/stats.js";
+
+test("import can keep local days, prefer the file, or replace everything", () => {
+  const local = new RankHistory(memoryStorage());
+  local.record("tracks", "short_term", entries(["a", "b"]), new Date(2026, 11, 1, 12));
+  local.record("tracks", "short_term", entries(["a", "b"]), new Date(2026, 11, 2, 12));
+
+  const other = new RankHistory(memoryStorage());
+  other.record("tracks", "short_term", entries(["b", "a"]), new Date(2026, 11, 2, 12)); // clashes
+  other.record("tracks", "short_term", entries(["c"]), new Date(2026, 11, 3, 12));      // new
+  const file = other.export();
+
+  assert.deepEqual(local.inspect(file), { total: 2, overlap: 1, fresh: 1, from: "2026-12-02", to: "2026-12-03" });
+
+  const keep = new RankHistory(memoryStorage());
+  keep.import(local.export(), "replace");
+  assert.deepEqual(keep.import(file, "keep"), { added: 1, replaced: 0 });
+  assert.deepEqual(keep.find("tracks", "short_term", "2026-12-02").keys, ["a", "b"], "ours kept");
+
+  const overwrite = new RankHistory(memoryStorage());
+  overwrite.import(local.export(), "replace");
+  assert.deepEqual(overwrite.import(file, "overwrite"), { added: 1, replaced: 1 });
+  assert.deepEqual(overwrite.find("tracks", "short_term", "2026-12-02").keys, ["b", "a"], "file's taken");
+  assert.equal(overwrite.list("tracks", "short_term").length, 3);
+
+  const replace = new RankHistory(memoryStorage());
+  replace.import(local.export(), "replace");
+  replace.import(file, "replace");
+  assert.deepEqual(replace.dates("tracks", "short_term"), ["2026-12-03", "2026-12-02"]);
+
+  assert.throws(() => local.inspect("not json"));
+});
+
+test("history rows show the change from the previous saved day", () => {
+  const points = [
+    { date: "d1", rank: 5 },
+    { date: "d2", rank: 3 },
+    { date: "d3", rank: null },
+    { date: "d4", rank: 7 },
+    { date: "d5", rank: 7 }
+  ];
+
+  assert.deepEqual(rankRows(points).map(r => [r.date, r.change]), [
+    ["d5", { type: "same" }],
+    ["d4", { type: "new" }],
+    ["d3", { type: "out" }],
+    ["d2", { type: "up", delta: 2 }],
+    ["d1", null]
+  ]);
+
+  assert.deepEqual(summarizeRanks(points), { days: 5, charted: 4, best: 3, average: 5.5, first: "d1" });
 });

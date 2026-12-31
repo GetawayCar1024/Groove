@@ -50,17 +50,32 @@ const album = (key, tracks, image = `https://img/${key}`) => ({
 });
 
 const routes = new Map();
+const requests = [];
+let batchEnabled = false;
 
 globalThis.fetch = async url => {
-  const path = new URL(url).pathname.replace("/v1/", "");
-  const body = routes.get(path);
+  const parsed = new URL(url);
+  const path = parsed.pathname.replace("/v1/", "");
+  requests.push(path);
 
-  return {
+  let body = routes.get(path);
+
+  // Batch endpoints: /tracks?ids=… and /albums?ids=… (null for unknown ids).
+  if ((path === "tracks" || path === "albums") && batchEnabled) {
+    const ids = (parsed.searchParams.get("ids") || "").split(",");
+    body = { [path]: ids.map(i => routes.get(`${path}/${i}`) ?? null) };
+  }
+
+  const response = {
     ok: body !== undefined,
     status: body !== undefined ? 200 : 404,
     headers: { get: () => null },
     json: async () => body ?? {}
   };
+
+  response.clone = () => response;
+
+  return response;
 };
 
 store.set(
@@ -111,4 +126,43 @@ test("someone else's playlist explains the copy-paste workaround", async () => {
 
   assert.equal(result.skippedPlaylists, 1);
   assert.equal(result.albums.length, 1);
+});
+
+test("pasted songs are fetched in batches when Spotify allows it", async () => {
+  const ids = Array.from({ length: 60 }, (_, i) => `t${String(i).padStart(21, "0")}`);
+  ids.forEach((tid, i) => routes.set(`tracks/${tid}`, { id: tid, name: `Song ${i}`, album: album(i % 2 ? "a" : "b", 10) }));
+
+  batchEnabled = true;
+  requests.length = 0;
+
+  const result = await fetchCollection(ids.map(tid => `spotify:track:${tid}`).join(" "));
+
+  batchEnabled = false;
+
+  assert.deepEqual(requests, ["tracks", "tracks"], "50 + 10 in two batch requests");
+  assert.equal(result.trackCount, 60);
+  assert.equal(result.tracks.length, 60);
+});
+
+test("without batch endpoints, songs fall back to one request each", async () => {
+  requests.length = 0;
+
+  const result = await fetchCollection(`spotify:track:${id("u")} spotify:track:${id("v")}`);
+
+  assert.deepEqual(requests, ["tracks", `tracks/${id("u")}`, `tracks/${id("v")}`]);
+  assert.equal(result.trackCount, 2);
+});
+
+test("other people's public playlists are read like your own", async () => {
+  routes.set(`playlists/${id("p")}`, { name: "A friend's mix" });
+  routes.set(`playlists/${id("p")}/items`, {
+    items: [{ added_at: "2026-12-01T00:00:00Z", item: { type: "track", id: "x1", name: "One", album: album("a", 10) } }],
+    total: 1,
+    next: null
+  });
+
+  const result = await fetchCollection(`https://open.spotify.com/playlist/${id("p")}`);
+
+  assert.equal(result.name, "A friend's mix");
+  assert.equal(result.trackCount, 1);
 });
